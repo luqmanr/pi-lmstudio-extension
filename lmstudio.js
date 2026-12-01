@@ -1,56 +1,394 @@
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
 const MODELS_JSON_PATH = path.join(os.homedir(), ".pi", "agent", "models.json");
+const SETTINGS_JSON_PATH = path.join(os.homedir(), ".pi", "agent", "settings.json");
+const DEFAULT_LMSTUDIO_BASE_URL = "http://127.0.0.1:1234/v1";
 
-async function syncModelsToConfig(ctx) {
+/** Resolves the provider baseUrl from a parsed models.json root. */
+function resolveBaseUrl(existingRoot) {
+  return existingRoot?.providers?.lmstudio?.baseUrl || DEFAULT_LMSTUDIO_BASE_URL;
+}
+
+// Fallbacks used only when the native /api/v0/models endpoint is unavailable
+// (older LM Studio versions) and nothing is saved in models.json.
+//
+// Auto-managed values are derived from live server metadata:
+//   - load target context: saved loadContextLength ?? (loaded ? loaded_context_length
+//       : min(max_context_length, defaults.loadContextLength))
+//   - contextWindow: loaded_context_length when loaded, else the load target
+//   - maxTokens: min(max_context_length, max(minMaxTokens, round(contextWindow * maxTokensFraction)))
+//
+// Per-model manual control: add "pinned": true to a model entry in models.json to
+// keep its contextWindow/maxTokens untouched by sync.
+const DEFAULT_LOAD_CONTEXT_LENGTH = 32768;
+const DEFAULT_MAX_TOKENS_FRACTION = 0.5;
+const DEFAULT_MIN_MAX_TOKENS = 8192;
+
+// Default thinking configuration applied only when a model doesn't define its own overrides
+const DEFAULT_THINKING_CONFIG = {
+  reasoning: true,
+  thinkingFormat: "openai",
+  thinkingLevelMap: {
+    minimal: null,
+    off: "none",
+    low: "low",
+    medium: "medium",
+    high: "xhigh"
+  }
+};
+
+/**
+ * Safely reads and parses a JSON file from disk.
+ * Returns { data, error } so callers can abort writes if the user left a syntax typo
+ * instead of overwriting their file with a blank object.
+ */
+function readJsonSafe(filePath) {
   try {
-    const response = await fetch("http://localhost:1234/v1/models");
-    if (!response.ok) return false;
-    
-    const data = await response.json();
-    const modelList = data.data.map(model => ({
-      id: model.id,
-      input: ["text"]
-    }));
+    if (!fs.existsSync(filePath)) {
+      return { data: {}, error: null };
+    }
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw) {
+      return { data: {}, error: null };
+    }
+    return { data: JSON.parse(raw), error: null };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
 
-    const configData = {
-      providers: {
-        lmstudio: {
-          baseUrl: "http://localhost:1234/v1",
-          api: "openai-completions",
-          apiKey: "lm-studio",
-          models: modelList
-        }
+/**
+ * Runs the LM Studio CLI (`lms`) safely across Windows, macOS, and Linux.
+ */
+function runLms(args) {
+  try {
+    return execFileSync("lms", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trim();
+  } catch (err) {
+    // Fallback for Windows when `lms` resolves via a .cmd/.bat shim
+    if (process.platform === "win32" && err.code === "ENOENT") {
+      const quotedArgs = args.map((arg) =>
+        /\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg
+      );
+      try {
+        return execFileSync("lms", quotedArgs, {
+          encoding: "utf8",
+          shell: true,
+          stdio: ["ignore", "pipe", "pipe"]
+        }).trim();
+      } catch (winErr) {
+        const stderr = winErr.stderr ? String(winErr.stderr).trim() : "";
+        throw new Error(stderr || winErr.message || `lms ${args.join(" ")} failed`);
       }
-    };
+    }
 
-    fs.mkdirSync(path.dirname(MODELS_JSON_PATH), { recursive: true });
-    fs.writeFileSync(MODELS_JSON_PATH, JSON.stringify(configData, null, 2), "utf8");
-    return true;
-  } catch (e) {
-    if (ctx) ctx.ui.notify("LM Studio Local Server is offline. Cannot sync models.", "error");
+    const stderr = err.stderr ? String(err.stderr).trim() : "";
+    throw new Error(stderr || err.message || `lms ${args.join(" ")} failed`);
+  }
+}
+
+/**
+ * Queries downloaded local quants from `lms ls --json` when the HTTP server has no active models.
+ */
+function getLocalModelChoices() {
+  try {
+    const raw = runLms(["ls", "--json"]);
+    const parsed = JSON.parse(raw);
+    const entries = Array.isArray(parsed) ? parsed : parsed.models || [];
+    return entries
+      .map((m) => m.modelKey || m.id || m.path)
+      .filter(Boolean)
+      .map((id) => ({ value: id, description: "Downloaded local quant" }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches models from LM Studio with real capacity metadata.
+ *
+ * Preferred: native REST API `/api/v0/models` (LM Studio >= 0.3.6), which returns
+ * max_context_length (architecture limit), loaded_context_length (what the server
+ * actually enforces right now), type (llm/vlm/embeddings), and capabilities.
+ *
+ * Fallback: OpenAI-compatible `/v1/models`, which only exposes ids.
+ *
+ * Returns [{ id, type, capabilities, maxContextLength, loadedContextLength, loaded }]
+ * or null when the server is unreachable.
+ */
+async function fetchLmStudioModels(baseUrl) {
+  // 1. Native API with metadata
+  try {
+    const response = await fetch(`${baseUrl.replace(/\/v1\/?$/, "")}/api/v0/models`);
+    if (response.ok) {
+      const data = await response.json();
+      const raw = Array.isArray(data.data) ? data.data : [];
+      const models = raw
+        .filter((m) => m.type !== "embeddings")
+        .map((m) => ({
+          id: m.id,
+          type: m.type === "vlm" ? "vlm" : "llm",
+          capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
+          maxContextLength: Number.isFinite(m.max_context_length) && m.max_context_length > 0
+            ? m.max_context_length
+            : null,
+          loadedContextLength: Number.isFinite(m.loaded_context_length) && m.loaded_context_length > 0
+            ? m.loaded_context_length
+            : null,
+          loaded: m.state === "loaded"
+        }));
+      if (models.length > 0) return models;
+      return []; // server reachable, but no models known yet
+    }
+  } catch {
+    // fall through to /v1/models
+  }
+
+  // 2. OpenAI-compatible fallback (bare ids, no capacity info)
+  try {
+    const response = await fetch(`${baseUrl}/models`);
+    if (response.ok) {
+      const data = await response.json();
+      const raw = Array.isArray(data.data) ? data.data : [];
+      return raw
+        .filter((m) => !/embed/i.test(m.id))
+        .map((m) => ({
+          id: m.id,
+          type: "llm",
+          capabilities: [],
+          maxContextLength: null,
+          loadedContextLength: null,
+          loaded: false
+        }));
+    }
+  } catch {
+    // server offline
+  }
+
+  return null;
+}
+
+/**
+ * Non-destructively merges updates into ~/.pi/agent/settings.json without touching other keys.
+ */
+function syncSettingsJson(patch = {}, ctx = null) {
+  const { data: current, error } = readJsonSafe(SETTINGS_JSON_PATH);
+  if (error) {
+    if (ctx) {
+      ctx.ui.notify(
+        `Skipped updating settings.json due to invalid JSON: ${error.message}`,
+        "warning"
+      );
+    }
     return false;
   }
+
+  const updated = {
+    ...current,
+    httpIdleTimeoutMs: current.httpIdleTimeoutMs ?? "disabled",
+    ...patch
+  };
+
+  if (JSON.stringify(current) !== JSON.stringify(updated)) {
+    fs.mkdirSync(path.dirname(SETTINGS_JSON_PATH), { recursive: true });
+    fs.writeFileSync(SETTINGS_JSON_PATH, JSON.stringify(updated, null, 2) + "\n", "utf8");
+  }
+
+  return true;
+}
+
+/**
+ * Derives per-model capacity values from live server metadata + saved config.
+ *
+ * Auto-managed fields (contextWindow / maxTokens) are recomputed on every sync
+ * unless the model entry has "pinned": true. Saved loadContextLength is always
+ * honored as the context size requested from `lms load`.
+ */
+function deriveModelCapacity(model, prev = {}, providerDefaults = {}) {
+  const loadContextLength = providerDefaults.loadContextLength ?? DEFAULT_LOAD_CONTEXT_LENGTH;
+  const maxTokensFraction = providerDefaults.maxTokensFraction ?? DEFAULT_MAX_TOKENS_FRACTION;
+  const minMaxTokens = providerDefaults.minMaxTokens ?? DEFAULT_MIN_MAX_TOKENS;
+  const archMax = model.maxContextLength;
+
+  const clampToArch = (n) => (archMax ? Math.min(n, archMax) : n);
+
+  // Context the server will actually have: currently-loaded size wins, otherwise
+  // the size we would ask `lms load` for (explicit saved value > provider default).
+  let loadTarget = prev.loadContextLength ?? null;
+  if (model.loaded && model.loadedContextLength && !prev.loadContextLength) {
+    loadTarget = model.loadedContextLength;
+  }
+  if (!loadTarget) {
+    loadTarget = clampToArch(loadContextLength);
+  }
+  if (archMax) loadTarget = Math.min(loadTarget, archMax);
+
+  const contextWindow = model.loaded && model.loadedContextLength
+    ? model.loadedContextLength
+    : loadTarget;
+
+  const autoMaxTokens = Math.max(
+    minMaxTokens,
+    Math.round(contextWindow * maxTokensFraction)
+  );
+  const maxTokens = Math.min(clampToArch(autoMaxTokens), contextWindow);
+
+  const pinned = prev.pinned === true;
+  const input = model.type === "vlm" ? ["text", "image"] : ["text"];
+
+  return {
+    loadContextLength: loadTarget,
+    contextWindow: pinned && Number.isFinite(prev.contextWindow) ? prev.contextWindow : contextWindow,
+    maxTokens: pinned && Number.isFinite(prev.maxTokens) ? prev.maxTokens : maxTokens,
+    pinned,
+    input
+  };
+}
+
+/**
+ * Non-destructively syncs LM Studio models into ~/.pi/agent/models.json:
+ * 1. Preserves all other providers (e.g., Anthropic, OpenRouter) in models.json.
+ * 2. Preserves custom provider-level properties on `providers.lmstudio`
+ *    (baseUrl, compat, defaults with loadContextLength / maxTokensFraction / minMaxTokens).
+ * 3. Derives contextWindow/maxTokens from live server metadata (auto-managed);
+ *    manual per-model values only win when the entry has "pinned": true.
+ * 4. Skips writing to disk if nothing actually changed.
+ */
+async function syncModelsToConfig(ctx) {
+  const { data: existingRoot, error: readError } = readJsonSafe(MODELS_JSON_PATH);
+  if (readError) {
+    if (ctx) {
+      ctx.ui.notify(
+        `Skipped syncing models.json due to invalid JSON: ${readError.message}`,
+        "warning"
+      );
+    }
+    return false;
+  }
+
+  const existingProviders = existingRoot?.providers ?? {};
+  const existingLmStudio = existingProviders.lmstudio ?? {};
+  const baseUrl = resolveBaseUrl(existingRoot);
+
+  const liveModels = await fetchLmStudioModels(baseUrl);
+  if (liveModels === null) {
+    if (ctx) {
+      ctx.ui.notify("LM Studio Local Server is offline. Cannot sync models.", "error");
+    }
+    return false;
+  }
+
+  const existingModelsMap = new Map(
+    (existingLmStudio.models ?? []).map((m) => [m.id, m])
+  );
+
+  const modelList = liveModels.map((model) => {
+    const prev = existingModelsMap.get(model.id) ?? {};
+    const capacity = deriveModelCapacity(model, prev, existingLmStudio.defaults ?? {});
+    // Capacity fields are auto-managed: strip them from the saved entry so stale
+    // hardcoded values can't win. "pinned": true opts a model out of auto-sync.
+    const { contextWindow: _cw, maxTokens: _mt, loadContextLength: _lc, ...prevRest } = prev;
+    return {
+      // 1. Extension defaults (auto-managed live capacity)
+      name: model.id,
+      input: capacity.input,
+      contextWindow: capacity.contextWindow,
+      maxTokens: capacity.maxTokens,
+      loadContextLength: capacity.loadContextLength,
+      ...DEFAULT_THINKING_CONFIG,
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0
+      },
+      // 2. Saved customizations — other fields (thinking config, name, etc.)
+      //    always take precedence; capacity fields only when pinned
+      ...(capacity.pinned
+        ? { contextWindow: prev.contextWindow, maxTokens: prev.maxTokens, pinned: true }
+        : {}),
+      ...prevRest,
+      // 3. Always-authoritative fields
+      name: prev.name ?? model.id,
+      id: model.id
+    };
+  });
+
+  const configData = {
+    ...existingRoot,
+    providers: {
+      ...existingProviders,
+      lmstudio: {
+        baseUrl,
+        api: "openai-completions",
+        apiKey: "lm-studio",
+        compat: {
+          supportsDeveloperRole: false,
+          supportsReasoningEffort: false,
+          maxTokensField: "max_tokens"
+        },
+        // Keep any manual provider-level overrides (custom baseUrl, compat,
+        // defaults { loadContextLength, maxTokensFraction, minMaxTokens }, etc.)
+        ...existingLmStudio,
+        models: modelList
+      }
+    }
+  };
+
+  // Only write to disk if the resulting config actually changed
+  if (JSON.stringify(existingRoot) !== JSON.stringify(configData)) {
+    fs.mkdirSync(path.dirname(MODELS_JSON_PATH), { recursive: true });
+    fs.writeFileSync(MODELS_JSON_PATH, JSON.stringify(configData, null, 2) + "\n", "utf8");
+  }
+
+  if (ctx?.modelRegistry?.refresh) {
+    ctx.modelRegistry.refresh();
+  }
+
+  return true;
 }
 
 export default async function init(pi) {
   await syncModelsToConfig(null);
+  syncSettingsJson();
 
   pi.registerCommand("lmstudio", {
     description: "Manage and switch local LM Studio model states",
     arguments: async () => {
+      const { data: existingRoot } = readJsonSafe(MODELS_JSON_PATH);
+      const baseUrl =
+        existingRoot?.providers?.lmstudio?.baseUrl || DEFAULT_LMSTUDIO_BASE_URL;
+
       let choices = [];
-      try {
-        const response = await fetch("http://localhost:1234/v1/models");
-        if (response.ok) {
-          const data = await response.json();
-          choices = data.data.map(m => ({ value: m.id, description: "Downloaded local quant" }));
-        }
-      } catch (e) {
-        choices = [{ value: "error", description: "LM Studio API offline" }];
+      const liveModels = await fetchLmStudioModels(baseUrl);
+      if (liveModels) {
+        const savedMap = new Map(
+          (existingRoot?.providers?.lmstudio?.models ?? []).map((m) => [m.id, m])
+        );
+        choices = liveModels.map((m) => {
+          const ctxLen = m.loaded ? m.loadedContextLength : (m.maxContextLength ?? null);
+          const ctxLabel = ctxLen ? `${Math.round(ctxLen / 1024)}K ctx` : "ctx ?";
+          const caps = m.capabilities.includes("tool_use") ? " tools" : "";
+          return {
+            value: m.id,
+            description: `${m.type.toUpperCase()}${caps} · ${ctxLabel}${m.loaded ? " · loaded" : ""} · ${
+              savedMap.has(m.id) ? "saved" : "new"
+            }`
+          };
+        });
+      }
+
+      if (choices.length === 0) {
+        choices = getLocalModelChoices();
+      }
+
+      if (choices.length === 0) {
+        choices = [{ value: "error", description: "LM Studio offline or no local models found" }];
       }
 
       choices.unshift({ value: "--all", description: "Unload every model from memory" });
@@ -69,7 +407,7 @@ export default async function init(pi) {
           name: "model",
           description: "Target model from local disk storage",
           required: false,
-          choices: choices
+          choices
         }
       ];
     },
@@ -78,74 +416,117 @@ export default async function init(pi) {
       let action = "";
       let modelName = "";
 
-      // ==========================================
-      // BULLETPROOF ARGUMENT PARSER (CATCH-ALL)
-      // ==========================================
-      
-      // Scenario A: Pi packages it as a Positional Array [ "unload", "--all" ]
       if (Array.isArray(args)) {
         action = args[0] ? String(args[0]) : "";
         modelName = args.slice(1).join(" ");
-      } 
-      // Scenario B: Pi packages it as a Flat String "unload --all"
-      else if (typeof args === "string") {
+      } else if (typeof args === "string") {
         const parts = args.trim().split(/\s+/);
         action = parts[0] ? String(parts[0]) : "";
         modelName = parts.slice(1).join(" ");
-      }
-      // Scenario C: Pi packages it as a Structured Object { action: "unload", model: "--all" }
-      else if (args && typeof args === "object") {
+      } else if (args && typeof args === "object") {
         action = typeof args.action === "string" ? args.action : "";
         modelName = typeof args.model === "string" ? args.model : "";
       }
 
-      // Sanitize parsed strings safely
       action = action.toLowerCase().trim();
       modelName = modelName.trim();
-
-      // ==========================================
-      // ROUTING LOGIC
-      // ==========================================
 
       if (action !== "load" && action !== "unload") {
         ctx.ui.notify("Usage: /lmstudio [load|unload] [model-name]", "error");
         return;
       }
 
-      // Universal VRAM Flush
-      if (action === "unload" && (!modelName || modelName === "--all")) {
-        ctx.ui.notify("Flushing VRAM: Unloading all models...", "info");
+      if (action === "unload") {
+        const unloadAll = !modelName || modelName === "--all";
+        ctx.ui.notify(
+          unloadAll ? "Flushing VRAM: Unloading all models..." : `Unloading ${modelName}...`,
+          "info"
+        );
         try {
-          execSync("lms unload --all", { stdio: "ignore" });
-          ctx.ui.notify("Successfully unloaded all models.", "success");
-        } catch (e) {
-          ctx.ui.notify("Failed to execute lms CLI.", "error");
-        }
-        return;
-      }
-
-      // Guard check for load actions
-      if (!modelName || modelName === "error") {
-        ctx.ui.notify(`Please specify a valid model name to ${action}.`, "error");
-        return;
-      }
-
-      ctx.ui.notify(`Instructing LM Studio to ${action}: ${modelName}...`, "info");
-      
-      try {
-        execSync(`lms ${action} "${modelName}"`, { stdio: "ignore" });
-        ctx.ui.notify(`Model successfully ${action}ed!`, "success");
-
-        if (action === "load") {
-          ctx.ui.notify("Updating local models.json configuration file...", "info");
+          runLms(unloadAll ? ["unload", "--all"] : ["unload", modelName]);
           await syncModelsToConfig(ctx);
-
-          ctx.ui.notify(`Updating Pi agent context to target ${modelName}...`, "info");
-          await pi.selectModel(modelName);
-          ctx.ui.notify(`Active workspace model changed to: ${modelName}`, "success");
+          ctx.ui.notify(
+            unloadAll ? "Successfully unloaded all models." : `Successfully unloaded ${modelName}.`,
+            "success"
+          );
+        } catch (err) {
+          ctx.ui.notify(`Failed to unload: ${err.message}`, "error");
         }
-      } catch (error) {
-        ctx.ui.notify(`Error processing: lms ${action} "${modelName}"`, "error");
+        return;
+      }
+
+      if (!modelName || modelName === "error") {
+        ctx.ui.notify("Please specify a valid model name to load.", "error");
+        return;
+      }
+
+      // Context size to request from `lms load`: explicit per-model
+      // loadContextLength > derived target (currently-loaded size or provider default).
+      const { data: existingRoot } = readJsonSafe(MODELS_JSON_PATH);
+      const savedModel = existingRoot?.providers?.lmstudio?.models?.find(
+        (m) => m.id === modelName
+      );
+      const providerDefaults = existingRoot?.providers?.lmstudio?.defaults ?? {};
+      const liveModels = (await fetchLmStudioModels(resolveBaseUrl(existingRoot))) ?? [];
+      const liveMeta = liveModels.find((m) => m.id === modelName);
+      const capacity = deriveModelCapacity(
+        liveMeta ?? { id: modelName, type: "llm", capabilities: [], maxContextLength: null, loadedContextLength: null, loaded: false },
+        savedModel ?? {},
+        providerDefaults
+      );
+      const targetContextWindow = savedModel?.loadContextLength ?? capacity.loadContextLength;
+
+      ctx.ui.notify(
+        `Loading ${modelName} (ctx: ${targetContextWindow}) into LM Studio...`,
+        "info"
+      );
+
+      try {
+        runLms([
+          "load",
+          modelName,
+          "--context-length",
+          String(targetContextWindow),
+          "--identifier",
+          modelName,
+          "--yes"
+        ]);
+        ctx.ui.notify(`Model loaded into VRAM: ${modelName}`, "success");
+
+        const synced = await syncModelsToConfig(ctx);
+        if (!synced) return;
+
+        const targetModel =
+          ctx.modelRegistry?.find?.("lmstudio", modelName) ??
+          ctx.modelRegistry?.getAll?.().find(
+            (m) => m.provider === "lmstudio" && m.id === modelName
+          );
+
+        if (!targetModel) {
+          ctx.ui.notify(
+            `Synced models.json, but "${modelName}" was not found in Pi's registry. Run /reload if needed.`,
+            "warning"
+          );
+          return;
+        }
+
+        const switched = await pi.setModel(targetModel);
+        if (switched === false) {
+          ctx.ui.notify(`Pi could not switch to "${modelName}" (check provider apiKey).`, "error");
+          return;
+        }
+
+        syncSettingsJson(
+          {
+            defaultProvider: "lmstudio",
+            defaultModel: modelName
+          },
+          ctx
+        );
+
+        ctx.ui.notify(`Active & default model set to: ${modelName}`, "success");
+      } catch (err) {
+        ctx.ui.notify(`Error loading "${modelName}": ${err.message}`, "error");
       }
     }
   });
