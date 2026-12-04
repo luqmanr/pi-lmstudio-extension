@@ -16,14 +16,16 @@ function resolveBaseUrl(existingRoot) {
 // (older LM Studio versions) and nothing is saved in models.json.
 //
 // Auto-managed values are derived from live server metadata:
-//   - load target context: saved loadContextLength ?? (loaded ? loaded_context_length
-//       : min(max_context_length, defaults.loadContextLength))
-//   - contextWindow: loaded_context_length when loaded, else the load target
+//   - load target context: provider defaults.loadContextLength
+//       (clamped to the model's architecture max)
+//   - contextWindow: loaded_context_length when the model is loaded, else the
+//       load target — reported to pi for accurate compaction, NEVER persisted
+//       as the next load target (a huge loaded context must not stick)
 //   - maxTokens: min(max_context_length, max(minMaxTokens, round(contextWindow * maxTokensFraction)))
 //
 // Per-model manual control: add "pinned": true to a model entry in models.json to
-// keep its contextWindow/maxTokens untouched by sync.
-const DEFAULT_LOAD_CONTEXT_LENGTH = 32768;
+// keep its contextWindow/maxTokens/loadContextLength untouched by sync.
+const DEFAULT_LOAD_CONTEXT_LENGTH = 16384;
 const DEFAULT_MAX_TOKENS_FRACTION = 0.5;
 const DEFAULT_MIN_MAX_TOKENS = 8192;
 
@@ -205,46 +207,48 @@ function syncSettingsJson(patch = {}, ctx = null) {
 /**
  * Derives per-model capacity values from live server metadata + saved config.
  *
- * Auto-managed fields (contextWindow / maxTokens) are recomputed on every sync
- * unless the model entry has "pinned": true. Saved loadContextLength is always
- * honored as the context size requested from `lms load`.
+ * Auto-managed fields (contextWindow / maxTokens / loadContextLength) are
+ * recomputed on every sync unless the model entry has "pinned": true.
+ * The currently-loaded context size is reported via contextWindow but is
+ * deliberately NOT reused as the next load target — reloading a model loaded
+ * at an oversized context would otherwise reproduce the same OOM crash.
  */
 function deriveModelCapacity(model, prev = {}, providerDefaults = {}) {
   const loadContextLength = providerDefaults.loadContextLength ?? DEFAULT_LOAD_CONTEXT_LENGTH;
   const maxTokensFraction = providerDefaults.maxTokensFraction ?? DEFAULT_MAX_TOKENS_FRACTION;
   const minMaxTokens = providerDefaults.minMaxTokens ?? DEFAULT_MIN_MAX_TOKENS;
   const archMax = model.maxContextLength;
+  const pinned = prev.pinned === true;
 
   const clampToArch = (n) => (archMax ? Math.min(n, archMax) : n);
 
-  // Context the server will actually have: currently-loaded size wins, otherwise
-  // the size we would ask `lms load` for (explicit saved value > provider default).
-  let loadTarget = prev.loadContextLength ?? null;
-  if (model.loaded && model.loadedContextLength && !prev.loadContextLength) {
-    loadTarget = model.loadedContextLength;
-  }
-  if (!loadTarget) {
-    loadTarget = clampToArch(loadContextLength);
-  }
-  if (archMax) loadTarget = Math.min(loadTarget, archMax);
+  // Context we ask `lms load` for: explicit pinned intent > provider default.
+  // NOT the currently-loaded size (see docstring above).
+  let loadTarget = pinned && Number.isFinite(prev.loadContextLength)
+    ? prev.loadContextLength
+    : loadContextLength;
+  loadTarget = clampToArch(loadTarget);
 
-  const contextWindow = model.loaded && model.loadedContextLength
+  // What pi should assume for this session: the size the server can actually
+  // honor right now (loaded) or the size we will request on load.
+  const liveContextWindow = model.loaded && model.loadedContextLength
     ? model.loadedContextLength
     : loadTarget;
 
-  const autoMaxTokens = Math.max(
-    minMaxTokens,
-    Math.round(contextWindow * maxTokensFraction)
-  );
-  const maxTokens = Math.min(clampToArch(autoMaxTokens), contextWindow);
+  const contextWindow = pinned && Number.isFinite(prev.contextWindow)
+    ? prev.contextWindow
+    : liveContextWindow;
 
-  const pinned = prev.pinned === true;
+  const maxTokens = pinned && Number.isFinite(prev.maxTokens)
+    ? prev.maxTokens
+    : Math.min(clampToArch(Math.max(minMaxTokens, Math.round(contextWindow * maxTokensFraction))), contextWindow);
+
   const input = model.type === "vlm" ? ["text", "image"] : ["text"];
 
   return {
     loadContextLength: loadTarget,
-    contextWindow: pinned && Number.isFinite(prev.contextWindow) ? prev.contextWindow : contextWindow,
-    maxTokens: pinned && Number.isFinite(prev.maxTokens) ? prev.maxTokens : maxTokens,
+    contextWindow,
+    maxTokens,
     pinned,
     input
   };
@@ -460,8 +464,9 @@ export default async function init(pi) {
         return;
       }
 
-      // Context size to request from `lms load`: explicit per-model
-      // loadContextLength > derived target (currently-loaded size or provider default).
+      // Context size to request from `lms load`: derived target (pinned explicit
+      // intent or provider default), clamped to the model's architecture max.
+      // Deliberately NOT the currently-loaded size — see deriveModelCapacity.
       const { data: existingRoot } = readJsonSafe(MODELS_JSON_PATH);
       const savedModel = existingRoot?.providers?.lmstudio?.models?.find(
         (m) => m.id === modelName
@@ -474,7 +479,7 @@ export default async function init(pi) {
         savedModel ?? {},
         providerDefaults
       );
-      const targetContextWindow = savedModel?.loadContextLength ?? capacity.loadContextLength;
+      const targetContextWindow = capacity.loadContextLength;
 
       ctx.ui.notify(
         `Loading ${modelName} (ctx: ${targetContextWindow}) into LM Studio...`,
